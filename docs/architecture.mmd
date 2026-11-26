@@ -1,0 +1,11 @@
+flowchart TD
+    A["Signed Webhook POST /webhook/p05/ingest"] --> B["Verify HMAC-SHA256 Fail-Closed"]
+    B -->|Invalid or Missing Secret| C["Return 401 or 500"]
+    B -->|Valid Signature| D["Acquire Redis Lock and Postgres UNIQUE Outbox Insert"]
+    D -->|Duplicate Key| E["Return 200 Duplicate Ignored"]
+    D -->|New Event| F["Return 202 Accepted and Dispatch Async Worker"]
+    F --> G["Deliver to Downstream API"]
+    G -->|2xx| H["Mark Delivered"]
+    G -->|429 or 5xx| I["Schedule Exponential Backoff Retry"]
+    G -->|4xx Permanent Error| J["Move to Dead-Letter Queue"]
+    J --> K["Operator Patches JSON and Replays with Audit Diff"]

@@ -20,19 +20,15 @@ This engine adds a fail-closed, production-style outbox pattern in front of any 
 
 ## How It Works
 
-```mermaid
-flowchart TD
-    A["Signed Webhook POST /webhook/p05/ingest"] --> B["Verify HMAC-SHA256 (Fail-Closed)"]
-    B -->|"Invalid or Missing Secret"| C["Return 401 or 500"]
-    B -->|"Valid Signature"| D["Acquire Redis Lock + Postgres UNIQUE Outbox Insert"]
-    D -->|"Duplicate Key"| E["Return 200 Duplicate Ignored"]
-    D -->|"New Event"| F["Return 202 Accepted and Dispatch Async Worker"]
-    F --> G["Deliver to Downstream API"]
-    G -->|"2xx"| H["Mark Delivered"]
-    G -->|"429 or 5xx"| I["Schedule Exponential Backoff Retry"]
-    G -->|"4xx Permanent Error"| J["Move to Dead-Letter Queue"]
-    J --> K["Operator Patches JSON and Replays with Audit Diff"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+    <img alt="Architecture Diagram" src="docs/architecture-light.svg" width="100%">
+  </picture>
+</p>
+
+*Source: [docs/architecture.mmd](docs/architecture.mmd)*
 
 - **Fail-closed security:** Requires `PROJ05_HMAC_SECRET` for ingress and `PROJ05_REPLAY_TOKEN` for replay endpoints; missing environment variables fail closed with HTTP 500 instead of falling back to hardcoded dev secrets.
 - **Dual-layer idempotency:** Combines atomic Redis `INCR` locks with a PostgreSQL `UNIQUE(idempotency_key)` outbox table so concurrent duplicate webhooks execute once and only once.
