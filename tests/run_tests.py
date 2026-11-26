@@ -11,6 +11,11 @@ and `shared-mock-sink` (http://localhost:8091), then writes `tests/TEST_REPORT.m
 
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _HelperPath
+if str(_HelperPath(__file__).resolve().parent) not in _sys.path:
+    _sys.path.insert(0, str(_HelperPath(__file__).resolve().parent))
+import _env_helpers as _envh
 import concurrent.futures
 import datetime
 import hashlib
@@ -103,59 +108,11 @@ def http_request_json(
 
 
 def psql_query_json(sql: str, database: str = "n8n_portfolio") -> list[dict[str, Any]]:
-    wrapped = f"SELECT COALESCE(json_agg(t), '[]'::json) FROM ({sql}) t;"
-    cmd = [
-        "wsl",
-        "-d",
-        "Ubuntu",
-        "-u",
-        "root",
-        "--",
-        "docker",
-        "exec",
-        "-i",
-        "shared-postgres",
-        "psql",
-        "-U",
-        "n8n_admin",
-        "-d",
-        database,
-        "-t",
-        "-A",
-        "-c",
-        wrapped,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True)
-    out = res.stdout.strip()
-    if not out:
-        return []
-    return json.loads(out)
+    return _envh.psql_json(sql, default_container="p05-postgres", db=database)
 
 
 def psql_exec(sql: str, database: str = "n8n_portfolio") -> str:
-    cmd = [
-        "wsl",
-        "-d",
-        "Ubuntu",
-        "-u",
-        "root",
-        "--",
-        "docker",
-        "exec",
-        "-i",
-        "shared-postgres",
-        "psql",
-        "-U",
-        "n8n_admin",
-        "-d",
-        database,
-        "-t",
-        "-A",
-        "-c",
-        sql,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True)
-    return res.stdout.strip()
+    return _envh.psql_exec(sql, default_container="p05-postgres", db=database, tuples_only=True)
 
 
 def poll_outbox_row(

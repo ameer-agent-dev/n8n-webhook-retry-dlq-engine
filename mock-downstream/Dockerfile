@@ -7,7 +7,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN useradd --create-home --uid 10001 appuser
+
 COPY tests/mock_downstream.py /app/mock_downstream.py
+RUN chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8105
 

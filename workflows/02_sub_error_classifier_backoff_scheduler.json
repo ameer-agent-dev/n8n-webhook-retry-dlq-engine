@@ -1,651 +1,596 @@
-Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
-Acquiring database migration lock...
-[
-  {
-    "updatedAt": "2026-11-26T07:58:20.585Z",
-    "createdAt": "2026-11-26T07:48:16.141Z",
-    "id": "kdzpoWktreCKdHxB",
-    "name": "Classify Errors and Schedule Backoff",
-    "description": "Classifies downstream HTTP failures (429 Retry-After, 5xx exponential backoff, permanent 4xx to dlq_dead), captures unhandled workflow errors via Error Trigger into proj05_dlq.dlq_events, and dispatches alerts to mock-sink.",
-    "active": true,
-    "isArchived": false,
-    "nodes": [
-      {
-        "id": "58a55799-c246-4c32-af47-1ba8b3e24610",
-        "name": "When Called by Outbox Worker",
-        "type": "n8n-nodes-base.executeWorkflowTrigger",
-        "typeVersion": 1.3,
-        "position": [
-          0,
-          96
-        ],
-        "parameters": {
-          "inputSource": "workflowInputs",
-          "workflowInputs": {
-            "values": [
-              {
-                "name": "outbox_id",
-                "type": "number"
-              },
-              {
-                "name": "idempotency_key",
-                "type": "string"
-              },
-              {
-                "name": "http_status",
-                "type": "number"
-              },
-              {
-                "name": "retry_after_header",
-                "type": "string"
-              },
-              {
-                "name": "error_message",
-                "type": "string"
-              },
-              {
-                "name": "response_body",
-                "type": "string"
-              },
-              {
-                "name": "attempt_count",
-                "type": "number"
-              },
-              {
-                "name": "max_attempts",
-                "type": "number"
-              },
-              {
-                "name": "payload_json",
-                "type": "string"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "id": "effb3437-4016-43e9-9e08-45130ebce210",
-        "name": "Classify HTTP Failure and Compute Backoff",
-        "type": "n8n-nodes-base.code",
-        "typeVersion": 2,
-        "position": [
-          272,
-          224
-        ],
-        "parameters": {
-          "mode": "runOnceForAllItems",
-          "language": "javaScript",
-          "jsCode": "const item = $input.first();\nconst j = (item && item.json) ? item.json : {};\nconst outboxId = Number(j.outbox_id || 0);\nconst idempotencyKey = String(j.idempotency_key || '');\nconst httpStatus = Number(j.http_status || 0);\nconst retryAfterRaw = String(j.retry_after_header || '').trim();\nconst errorMessage = String(j.error_message || ('Downstream returned HTTP ' + String(httpStatus))).slice(0, 1000);\nconst attemptCount = Math.max(1, Number(j.attempt_count || 1));\nconst maxAttempts = Math.max(1, Number(j.max_attempts || 5));\n\nlet responseJson = '{}';\ntry {\n  const parsed = typeof j.response_body === 'string' ? JSON.parse(j.response_body || '{}') : (j.response_body || {});\n  responseJson = JSON.stringify(parsed);\n} catch (e) {\n  responseJson = JSON.stringify({ raw: String(j.response_body || '').slice(0, 500) });\n}\n\nlet payloadJson = '{}';\ntry {\n  const parsedP = typeof j.payload_json === 'string' ? JSON.parse(j.payload_json || '{}') : (j.payload_json || {});\n  payloadJson = JSON.stringify(parsedP);\n} catch (e) {\n  payloadJson = JSON.stringify({ raw: String(j.payload_json || '').slice(0, 500) });\n}\n\nlet decision = 'dlq_dead';\nlet errorClass = 'permanent_4xx';\nlet delaySeconds = 0;\n\nif (httpStatus === 429) {\n  let parsedDelay = 5;\n  if (retryAfterRaw.length > 0) {\n    const asNum = Number(retryAfterRaw);\n    if (!Number.isNaN(asNum) && Number.isFinite(asNum)) {\n      parsedDelay = Math.max(1, Math.ceil(asNum));\n    } else {\n      const ts = Date.parse(retryAfterRaw);\n      if (!Number.isNaN(ts)) {\n        parsedDelay = Math.max(1, Math.ceil((ts - Date.now()) / 1000));\n      }\n    }\n  }\n  if (attemptCount < maxAttempts) {\n    decision = 'retry_scheduled';\n    errorClass = 'rate_limit_429';\n    delaySeconds = parsedDelay;\n  } else {\n    decision = 'dlq_dead';\n    errorClass = 'rate_limit_429_exhausted';\n    delaySeconds = 0;\n  }\n} else if (httpStatus === 0 || httpStatus === 408 || httpStatus >= 500) {\n  if (attemptCount < maxAttempts) {\n    decision = 'retry_scheduled';\n    errorClass = httpStatus === 0 ? 'network_timeout' : 'transient_5xx';\n    delaySeconds = Math.min(60, Math.pow(2, Math.max(0, attemptCount - 1)));\n  } else {\n    decision = 'dlq_dead';\n    errorClass = 'exhausted_5xx';\n    delaySeconds = 0;\n  }\n} else {\n  decision = 'dlq_dead';\n  errorClass = 'permanent_4xx';\n  delaySeconds = 0;\n}\n\nreturn [{\n  json: {\n    outbox_id: outboxId,\n    idempotency_key: idempotencyKey,\n    http_status: httpStatus,\n    attempt_count: attemptCount,\n    max_attempts: maxAttempts,\n    decision,\n    error_class: errorClass,\n    delay_seconds: delaySeconds,\n    error_message: errorMessage,\n    response_json: responseJson,\n    payload_json: payloadJson,\n    execution_id: String($execution.id || '')\n  }\n}];"
-        },
-        "notes": "Deterministic HTTP error classifier: 429 parses Retry-After header, 5xx/timeout computes exponential backoff 2^(attempt-1)s up to max_attempts, permanent 4xx routes immediately to dlq_dead."
-      },
-      {
-        "id": "03975fc4-3977-487b-93d0-44ba56f3a619",
-        "name": "Should Schedule Retry",
-        "type": "n8n-nodes-base.if",
-        "typeVersion": 2.2,
-        "position": [
-          496,
-          224
-        ],
-        "parameters": {
-          "conditions": {
-            "options": {
-              "caseSensitive": true,
-              "leftValue": "",
-              "typeValidation": "strict"
+{
+  "name": "[Webhook DLQ Engine] 3. Error Classifier & Backoff Scheduler",
+  "description": "Classifies downstream HTTP failures (429 Retry-After, 5xx exponential backoff, permanent 4xx to dlq_dead), captures unhandled workflow errors via Error Trigger into proj05_dlq.dlq_events, and dispatches alerts to mock-sink.",
+  "active": false,
+  "nodes": [
+    {
+      "id": "58a55799-c246-4c32-af47-1ba8b3e24610",
+      "name": "When Called by Outbox Worker",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "outbox_id",
+              "type": "number"
             },
-            "conditions": [
-              {
-                "leftValue": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.decision === 'retry_scheduled' }}",
-                "operator": {
-                  "type": "boolean",
-                  "operation": "true"
-                }
-              }
-            ],
-            "combinator": "and"
-          }
-        }
-      },
-      {
-        "id": "4185af56-0f20-4611-b030-2214fb64fdfc",
-        "name": "Schedule Backoff Retry in Postgres",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          800,
-          128
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'retry_scheduled', locked_at = NULL, locked_by_execution_id = NULL, next_retry_at = NOW() + make_interval(secs => $2::double precision), retry_after_seconds = $2::integer, last_http_status = $3::integer, last_error = $4, last_response = $5::jsonb, updated_at = NOW() WHERE id = $1::bigint RETURNING id, idempotency_key, status, attempt_count, next_retry_at, retry_after_seconds, last_http_status",
-          "options": {
-            "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.delay_seconds, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.response_json] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "fb895474-e116-4441-b0e2-29c8bb97b97a",
-        "name": "Return Retry Scheduled",
-        "type": "n8n-nodes-base.set",
-        "typeVersion": 3.4,
-        "position": [
-          1024,
-          128
-        ],
-        "parameters": {
-          "mode": "manual",
-          "includeOtherFields": false,
-          "assignments": {
-            "assignments": [
-              {
-                "id": "ok",
-                "name": "ok",
-                "value": "={{ true }}",
-                "type": "boolean"
-              },
-              {
-                "id": "decision",
-                "name": "decision",
-                "value": "retry_scheduled",
-                "type": "string"
-              },
-              {
-                "id": "outbox_id",
-                "name": "outbox_id",
-                "value": "={{ Number($('Schedule Backoff Retry in Postgres').item.json.id || $('Classify HTTP Failure and Compute Backoff').item.json.outbox_id) }}",
-                "type": "number"
-              },
-              {
-                "id": "idempotency_key",
-                "name": "idempotency_key",
-                "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key }}",
-                "type": "string"
-              },
-              {
-                "id": "error_class",
-                "name": "error_class",
-                "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.error_class }}",
-                "type": "string"
-              },
-              {
-                "id": "http_status",
-                "name": "http_status",
-                "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status) }}",
-                "type": "number"
-              },
-              {
-                "id": "delay_seconds",
-                "name": "delay_seconds",
-                "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.delay_seconds) }}",
-                "type": "number"
-              },
-              {
-                "id": "next_retry_at",
-                "name": "next_retry_at",
-                "value": "={{ String($('Schedule Backoff Retry in Postgres').item.json.next_retry_at || '') }}",
-                "type": "string"
-              },
-              {
-                "id": "dlq_event_id",
-                "name": "dlq_event_id",
-                "value": "={{ 0 }}",
-                "type": "number"
-              },
-              {
-                "id": "classifier_execution_id",
-                "name": "classifier_execution_id",
-                "value": "={{ String($execution.id || \"\") }}",
-                "type": "string"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "id": "9c1a21e5-0220-4781-a754-400415378da3",
-        "name": "Mark Outbox Row DLQ Dead",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          800,
-          320
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'dlq_dead', locked_at = NULL, locked_by_execution_id = NULL, next_retry_at = NULL, last_http_status = $2::integer, last_error = $3, last_response = $4::jsonb, updated_at = NOW() WHERE id = $1::bigint RETURNING id, idempotency_key, status, attempt_count, last_http_status",
-          "options": {
-            "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.response_json] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "b131cd6c-182d-422e-a860-0734898da6fc",
-        "name": "Insert DLQ Event Record",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          1024,
-          320
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "INSERT INTO proj05_dlq.dlq_events (outbox_id, idempotency_key, error_class, http_status, error_message, failed_payload, failed_workflow_name, failed_execution_id, resolved) VALUES ($1::bigint, $2, $3, $4::integer, $5, $6::jsonb, $7, $8, FALSE) RETURNING id, outbox_id, idempotency_key, error_class, http_status, created_at",
-          "options": {
-            "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key, $('Classify HTTP Failure and Compute Backoff').item.json.error_class, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.payload_json, 'Process Outbox Async Worker', String($execution.id || '')] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "7544b548-0d12-486a-9d59-4c5b906e4f23",
-        "name": "Send DLQ Alert to Mock Sink",
-        "type": "n8n-nodes-base.httpRequest",
-        "typeVersion": 4.5,
-        "position": [
-          1248,
-          320
-        ],
-        "parameters": {
-          "method": "POST",
-          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p05' }}",
-          "sendBody": true,
-          "contentType": "json",
-          "specifyBody": "json",
-          "jsonBody": "={{ JSON.stringify({ channel: 'proj05_dlq_alert', severity: 'critical', event: 'dlq_dead', outbox_id: Number($('Classify HTTP Failure and Compute Backoff').item.json.outbox_id), dlq_event_id: Number($('Insert DLQ Event Record').item.json.id || 0), idempotency_key: $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key, error_class: $('Classify HTTP Failure and Compute Backoff').item.json.error_class, http_status: Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status), error_message: $('Classify HTTP Failure and Compute Backoff').item.json.error_message, replay_endpoint: '/webhook/p05/dlq-replay', execution_id: String($execution.id || '') }) }}",
-          "options": {
-            "timeout": 5000
-          }
-        },
-        "retryOnFail": true,
-        "maxTries": 2,
-        "waitBetweenTries": 500,
-        "onError": "continueRegularOutput"
-      },
-      {
-        "id": "e12ac176-6453-4006-b8cb-ebeba46c22ea",
-        "name": "Return DLQ Routed",
-        "type": "n8n-nodes-base.set",
-        "typeVersion": 3.4,
-        "position": [
-          1472,
-          320
-        ],
-        "parameters": {
-          "mode": "manual",
-          "includeOtherFields": false,
-          "assignments": {
-            "assignments": [
-              {
-                "id": "ok",
-                "name": "ok",
-                "value": "={{ true }}",
-                "type": "boolean"
-              },
-              {
-                "id": "decision",
-                "name": "decision",
-                "value": "dlq_dead",
-                "type": "string"
-              },
-              {
-                "id": "outbox_id",
-                "name": "outbox_id",
-                "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.outbox_id) }}",
-                "type": "number"
-              },
-              {
-                "id": "idempotency_key",
-                "name": "idempotency_key",
-                "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key }}",
-                "type": "string"
-              },
-              {
-                "id": "error_class",
-                "name": "error_class",
-                "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.error_class }}",
-                "type": "string"
-              },
-              {
-                "id": "http_status",
-                "name": "http_status",
-                "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status) }}",
-                "type": "number"
-              },
-              {
-                "id": "delay_seconds",
-                "name": "delay_seconds",
-                "value": "={{ 0 }}",
-                "type": "number"
-              },
-              {
-                "id": "next_retry_at",
-                "name": "next_retry_at",
-                "value": "",
-                "type": "string"
-              },
-              {
-                "id": "dlq_event_id",
-                "name": "dlq_event_id",
-                "value": "={{ Number($('Insert DLQ Event Record').item.json.id || 0) }}",
-                "type": "number"
-              },
-              {
-                "id": "classifier_execution_id",
-                "name": "classifier_execution_id",
-                "value": "={{ String($execution.id || \"\") }}",
-                "type": "string"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "id": "4763f252-5cbb-40e0-bf26-0940d61e4d45",
-        "name": "On Unhandled Workflow Error",
-        "type": "n8n-nodes-base.errorTrigger",
-        "typeVersion": 1,
-        "position": [
-          0,
-          416
-        ],
-        "parameters": {}
-      },
-      {
-        "id": "21e00ef6-392f-4b9a-b2c7-0633772d5022",
-        "name": "Record Unhandled Error in DLQ",
-        "type": "n8n-nodes-base.postgres",
-        "typeVersion": 2.8,
-        "position": [
-          272,
-          544
-        ],
-        "parameters": {
-          "operation": "executeQuery",
-          "query": "INSERT INTO proj05_dlq.dlq_events (outbox_id, idempotency_key, error_class, http_status, error_message, failed_payload, failed_workflow_name, failed_execution_id, resolved) VALUES (NULL, $1, 'unhandled_workflow_error', 500, $2, $3::jsonb, $4, $5, FALSE) RETURNING id, error_class, failed_workflow_name, failed_execution_id, created_at",
-          "options": {
-            "queryReplacement": "={{ ['err-' + String($('On Unhandled Workflow Error').item.json.execution?.id || $execution.id || 'unknown'), String($('On Unhandled Workflow Error').item.json.execution?.error?.message || 'Unhandled workflow failure').slice(0, 1000), JSON.stringify($('On Unhandled Workflow Error').item.json || {}), String($('On Unhandled Workflow Error').item.json.workflow?.name || 'unknown_workflow'), String($('On Unhandled Workflow Error').item.json.execution?.id || '')] }}"
-          }
-        },
-        "credentials": {
-          "postgres": {
-            "id": "cred_shared_postgres_01",
-            "name": "Shared Local Postgres"
-          }
-        }
-      },
-      {
-        "id": "cd62d7a2-8156-40a4-b9fa-8fd540bd181f",
-        "name": "Alert Unhandled Error to Mock Sink",
-        "type": "n8n-nodes-base.httpRequest",
-        "typeVersion": 4.5,
-        "position": [
-          496,
-          544
-        ],
-        "parameters": {
-          "method": "POST",
-          "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p05' }}",
-          "sendBody": true,
-          "contentType": "json",
-          "specifyBody": "json",
-          "jsonBody": "={{ JSON.stringify({ channel: 'proj05_error_trigger', severity: 'critical', event: 'unhandled_workflow_error', dlq_event_id: Number($('Record Unhandled Error in DLQ').item.json.id || 0), failed_workflow: $('On Unhandled Workflow Error').item.json.workflow?.name || 'unknown', failed_execution_id: String($('On Unhandled Workflow Error').item.json.execution?.id || ''), error_message: $('On Unhandled Workflow Error').item.json.execution?.error?.message || 'Unhandled workflow error' }) }}",
-          "options": {
-            "timeout": 5000
-          }
-        },
-        "retryOnFail": true,
-        "maxTries": 2,
-        "waitBetweenTries": 500,
-        "onError": "continueRegularOutput"
-      },
-      {
-        "id": "722ace8e-e8c7-4457-abd8-e2281663b49d",
-        "name": "Sticky Note 8ac9bd0e",
-        "type": "n8n-nodes-base.stickyNote",
-        "typeVersion": 1,
-        "position": [
-          -32,
-          0
-        ],
-        "parameters": {
-          "content": "### Error Classification & Global Error Trigger\nRoutes 429 (Retry-After) & 5xx (<5 tries) to backoff; permanent 4xx/exhausted retries and uncaught crashes land in proj05_dlq.dlq_events.",
-          "color": 3,
-          "width": 160,
-          "height": 544
+            {
+              "name": "idempotency_key",
+              "type": "string"
+            },
+            {
+              "name": "http_status",
+              "type": "number"
+            },
+            {
+              "name": "retry_after_header",
+              "type": "string"
+            },
+            {
+              "name": "error_message",
+              "type": "string"
+            },
+            {
+              "name": "response_body",
+              "type": "string"
+            },
+            {
+              "name": "attempt_count",
+              "type": "number"
+            },
+            {
+              "name": "max_attempts",
+              "type": "number"
+            },
+            {
+              "name": "payload_json",
+              "type": "string"
+            }
+          ]
         }
       }
-    ],
-    "connections": {
-      "When Called by Outbox Worker": {
-        "main": [
-          [
-            {
-              "node": "Classify HTTP Failure and Compute Backoff",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
+    },
+    {
+      "id": "effb3437-4016-43e9-9e08-45130ebce210",
+      "name": "Classify HTTP Failure and Compute Backoff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const item = $input.first();\nconst j = (item && item.json) ? item.json : {};\nconst outboxId = Number(j.outbox_id || 0);\nconst idempotencyKey = String(j.idempotency_key || '');\nconst httpStatus = Number(j.http_status || 0);\nconst retryAfterRaw = String(j.retry_after_header || '').trim();\nconst errorMessage = String(j.error_message || ('Downstream returned HTTP ' + String(httpStatus))).slice(0, 1000);\nconst attemptCount = Math.max(1, Number(j.attempt_count || 1));\nconst maxAttempts = Math.max(1, Number(j.max_attempts || 5));\n\nlet responseJson = '{}';\ntry {\n  const parsed = typeof j.response_body === 'string' ? JSON.parse(j.response_body || '{}') : (j.response_body || {});\n  responseJson = JSON.stringify(parsed);\n} catch (e) {\n  responseJson = JSON.stringify({ raw: String(j.response_body || '').slice(0, 500) });\n}\n\nlet payloadJson = '{}';\ntry {\n  const parsedP = typeof j.payload_json === 'string' ? JSON.parse(j.payload_json || '{}') : (j.payload_json || {});\n  payloadJson = JSON.stringify(parsedP);\n} catch (e) {\n  payloadJson = JSON.stringify({ raw: String(j.payload_json || '').slice(0, 500) });\n}\n\nlet decision = 'dlq_dead';\nlet errorClass = 'permanent_4xx';\nlet delaySeconds = 0;\n\nif (httpStatus === 429) {\n  let parsedDelay = 5;\n  if (retryAfterRaw.length > 0) {\n    const asNum = Number(retryAfterRaw);\n    if (!Number.isNaN(asNum) && Number.isFinite(asNum)) {\n      parsedDelay = Math.max(1, Math.ceil(asNum));\n    } else {\n      const ts = Date.parse(retryAfterRaw);\n      if (!Number.isNaN(ts)) {\n        parsedDelay = Math.max(1, Math.ceil((ts - Date.now()) / 1000));\n      }\n    }\n  }\n  if (attemptCount < maxAttempts) {\n    decision = 'retry_scheduled';\n    errorClass = 'rate_limit_429';\n    delaySeconds = parsedDelay;\n  } else {\n    decision = 'dlq_dead';\n    errorClass = 'rate_limit_429_exhausted';\n    delaySeconds = 0;\n  }\n} else if (httpStatus === 0 || httpStatus === 408 || httpStatus >= 500) {\n  if (attemptCount < maxAttempts) {\n    decision = 'retry_scheduled';\n    errorClass = httpStatus === 0 ? 'network_timeout' : 'transient_5xx';\n    delaySeconds = Math.min(60, Math.pow(2, Math.max(0, attemptCount - 1)));\n  } else {\n    decision = 'dlq_dead';\n    errorClass = 'exhausted_5xx';\n    delaySeconds = 0;\n  }\n} else {\n  decision = 'dlq_dead';\n  errorClass = 'permanent_4xx';\n  delaySeconds = 0;\n}\n\nreturn [{\n  json: {\n    outbox_id: outboxId,\n    idempotency_key: idempotencyKey,\n    http_status: httpStatus,\n    attempt_count: attemptCount,\n    max_attempts: maxAttempts,\n    decision,\n    error_class: errorClass,\n    delay_seconds: delaySeconds,\n    error_message: errorMessage,\n    response_json: responseJson,\n    payload_json: payloadJson,\n    execution_id: String($execution.id || '')\n  }\n}];"
       },
-      "Classify HTTP Failure and Compute Backoff": {
-        "main": [
-          [
+      "notes": "Deterministic HTTP error classifier: 429 parses Retry-After header, 5xx/timeout computes exponential backoff 2^(attempt-1)s up to max_attempts, permanent 4xx routes immediately to dlq_dead."
+    },
+    {
+      "id": "03975fc4-3977-487b-93d0-44ba56f3a619",
+      "name": "Should Schedule Retry",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        496,
+        224
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
             {
-              "node": "Should Schedule Retry",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Should Schedule Retry": {
-        "main": [
-          [
-            {
-              "node": "Schedule Backoff Retry in Postgres",
-              "type": "main",
-              "index": 0
+              "leftValue": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.decision === 'retry_scheduled' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
             }
           ],
-          [
-            {
-              "node": "Mark Outbox Row DLQ Dead",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Schedule Backoff Retry in Postgres": {
-        "main": [
-          [
-            {
-              "node": "Return Retry Scheduled",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Mark Outbox Row DLQ Dead": {
-        "main": [
-          [
-            {
-              "node": "Insert DLQ Event Record",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Insert DLQ Event Record": {
-        "main": [
-          [
-            {
-              "node": "Send DLQ Alert to Mock Sink",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Send DLQ Alert to Mock Sink": {
-        "main": [
-          [
-            {
-              "node": "Return DLQ Routed",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "On Unhandled Workflow Error": {
-        "main": [
-          [
-            {
-              "node": "Record Unhandled Error in DLQ",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      },
-      "Record Unhandled Error in DLQ": {
-        "main": [
-          [
-            {
-              "node": "Alert Unhandled Error to Mock Sink",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
-      }
-    },
-    "settings": {
-      "executionOrder": "v1",
-      "availableInMCP": true
-    },
-    "staticData": null,
-    "meta": {
-      "aiBuilderAssisted": true,
-      "builderVariant": "mcp"
-    },
-    "nodeGroups": [
-      {
-        "id": "9a4a14a0-93fe-4754-988f-f04fc7863c92",
-        "name": "Classify Failure",
-        "nodeIds": [
-          "effb3437-4016-43e9-9e08-45130ebce210",
-          "03975fc4-3977-487b-93d0-44ba56f3a619"
-        ],
-        "description": "Classifies HTTP 429 Retry-After, transient 5xx backoff, and permanent 4xx failures"
-      },
-      {
-        "id": "2c6ec49d-389e-40bf-be74-c9eb80803afc",
-        "name": "Schedule Backoff Retry",
-        "nodeIds": [
-          "4185af56-0f20-4611-b030-2214fb64fdfc",
-          "fb895474-e116-4441-b0e2-29c8bb97b97a"
-        ],
-        "description": "Updates webhook_outbox with next_retry_at and returns retry metadata"
-      },
-      {
-        "id": "bf898dff-a6d1-46e4-a837-c51293c71325",
-        "name": "Route to DLQ and Alert",
-        "nodeIds": [
-          "9c1a21e5-0220-4781-a754-400415378da3",
-          "b131cd6c-182d-422e-a860-0734898da6fc",
-          "7544b548-0d12-486a-9d59-4c5b906e4f23",
-          "e12ac176-6453-4006-b8cb-ebeba46c22ea"
-        ],
-        "description": "Moves permanent or exhausted failures to dlq_dead, logs dlq_events, and alerts mock-sink"
-      },
-      {
-        "id": "b621c896-d7dd-4c8b-ac7b-92c746fe95c9",
-        "name": "Capture Unhandled Crash",
-        "nodeIds": [
-          "21e00ef6-392f-4b9a-b2c7-0633772d5022",
-          "cd62d7a2-8156-40a4-b9fa-8fd540bd181f"
-        ],
-        "description": "Persists uncaught workflow errors from Error Trigger into dlq_events and notifies sink"
-      }
-    ],
-    "pinData": null,
-    "versionId": "a50eeda9-56d3-4a12-8aac-71b23b6c9f0e",
-    "activeVersionId": "a50eeda9-56d3-4a12-8aac-71b23b6c9f0e",
-    "versionCounter": 1,
-    "triggerCount": 0,
-    "sourceWorkflowId": null,
-    "tags": [
-      {
-        "updatedAt": "2026-11-26T04:00:15.445Z",
-        "createdAt": "2026-11-26T04:00:15.445Z",
-        "id": "xPDPA8oc8k6z2tyT",
-        "name": "subworkflow"
-      },
-      {
-        "updatedAt": "2026-11-26T04:00:15.455Z",
-        "createdAt": "2026-11-26T04:00:15.455Z",
-        "id": "ngGNfpKnGbC2stWo",
-        "name": "error-handler"
-      },
-      {
-        "updatedAt": "2026-11-26T07:58:20.566Z",
-        "createdAt": "2026-11-26T07:58:20.566Z",
-        "id": "jDGFWeMAzbZ8nJmO",
-        "name": "proj05"
-      },
-      {
-        "updatedAt": "2026-11-26T07:58:20.570Z",
-        "createdAt": "2026-11-26T07:58:20.570Z",
-        "id": "JfRVHS9jTzXBmAbU",
-        "name": "dlq"
-      }
-    ],
-    "shared": [
-      {
-        "updatedAt": "2026-11-26T07:48:16.141Z",
-        "createdAt": "2026-11-26T07:48:16.141Z",
-        "role": "workflow:owner",
-        "workflowId": "kdzpoWktreCKdHxB",
-        "projectId": "xijPJHRZH6z7wTq3",
-        "project": {
-          "updatedAt": "2026-11-26T02:47:41.107Z",
-          "createdAt": "2026-11-26T02:19:55.645Z",
-          "id": "xijPJHRZH6z7wTq3",
-          "name": "ameer hamza <ameerhamza.ec+10@gmail.com>",
-          "type": "personal",
-          "icon": null,
-          "description": null,
-          "customTelemetryTags": [],
-          "creatorId": "8820c1ff-f529-4ec8-8c96-81b320d0ac54"
+          "combinator": "and"
         }
       }
-    ],
-    "versionMetadata": {
-      "name": "Initial version",
-      "description": "Created with 13 nodes: When Called by Outbox Worker, Classify HTTP Failure and Compute Backoff, Should Schedule Retry, Schedule Backoff Retry in Postgres, Return Retry Scheduled and 8 more"
+    },
+    {
+      "id": "4185af56-0f20-4611-b030-2214fb64fdfc",
+      "name": "Schedule Backoff Retry in Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        800,
+        128
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'retry_scheduled', locked_at = NULL, locked_by_execution_id = NULL, next_retry_at = NOW() + make_interval(secs => $2::double precision), retry_after_seconds = $2::integer, last_http_status = $3::integer, last_error = $4, last_response = $5::jsonb, updated_at = NOW() WHERE id = $1::bigint RETURNING id, idempotency_key, status, attempt_count, next_retry_at, retry_after_seconds, last_http_status",
+        "options": {
+          "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.delay_seconds, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.response_json] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "fb895474-e116-4441-b0e2-29c8bb97b97a",
+      "name": "Return Retry Scheduled",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1024,
+        128
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ok",
+              "name": "ok",
+              "value": "={{ true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "decision",
+              "name": "decision",
+              "value": "retry_scheduled",
+              "type": "string"
+            },
+            {
+              "id": "outbox_id",
+              "name": "outbox_id",
+              "value": "={{ Number($('Schedule Backoff Retry in Postgres').item.json.id || $('Classify HTTP Failure and Compute Backoff').item.json.outbox_id) }}",
+              "type": "number"
+            },
+            {
+              "id": "idempotency_key",
+              "name": "idempotency_key",
+              "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key }}",
+              "type": "string"
+            },
+            {
+              "id": "error_class",
+              "name": "error_class",
+              "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.error_class }}",
+              "type": "string"
+            },
+            {
+              "id": "http_status",
+              "name": "http_status",
+              "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status) }}",
+              "type": "number"
+            },
+            {
+              "id": "delay_seconds",
+              "name": "delay_seconds",
+              "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.delay_seconds) }}",
+              "type": "number"
+            },
+            {
+              "id": "next_retry_at",
+              "name": "next_retry_at",
+              "value": "={{ String($('Schedule Backoff Retry in Postgres').item.json.next_retry_at || '') }}",
+              "type": "string"
+            },
+            {
+              "id": "dlq_event_id",
+              "name": "dlq_event_id",
+              "value": "={{ 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "classifier_execution_id",
+              "name": "classifier_execution_id",
+              "value": "={{ String($execution.id || \"\") }}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "9c1a21e5-0220-4781-a754-400415378da3",
+      "name": "Mark Outbox Row DLQ Dead",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        800,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'dlq_dead', locked_at = NULL, locked_by_execution_id = NULL, next_retry_at = NULL, last_http_status = $2::integer, last_error = $3, last_response = $4::jsonb, updated_at = NOW() WHERE id = $1::bigint RETURNING id, idempotency_key, status, attempt_count, last_http_status",
+        "options": {
+          "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.response_json] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "b131cd6c-182d-422e-a860-0734898da6fc",
+      "name": "Insert DLQ Event Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1024,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO proj05_dlq.dlq_events (outbox_id, idempotency_key, error_class, http_status, error_message, failed_payload, failed_workflow_name, failed_execution_id, resolved) VALUES ($1::bigint, $2, $3, $4::integer, $5, $6::jsonb, $7, $8, FALSE) RETURNING id, outbox_id, idempotency_key, error_class, http_status, created_at",
+        "options": {
+          "queryReplacement": "={{ [$('Classify HTTP Failure and Compute Backoff').item.json.outbox_id, $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key, $('Classify HTTP Failure and Compute Backoff').item.json.error_class, $('Classify HTTP Failure and Compute Backoff').item.json.http_status, $('Classify HTTP Failure and Compute Backoff').item.json.error_message, $('Classify HTTP Failure and Compute Backoff').item.json.payload_json, 'Process Outbox Async Worker', String($execution.id || '')] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "7544b548-0d12-486a-9d59-4c5b906e4f23",
+      "name": "Send DLQ Alert to Mock Sink",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1248,
+        320
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p05' }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: 'proj05_dlq_alert', severity: 'critical', event: 'dlq_dead', outbox_id: Number($('Classify HTTP Failure and Compute Backoff').item.json.outbox_id), dlq_event_id: Number($('Insert DLQ Event Record').item.json.id || 0), idempotency_key: $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key, error_class: $('Classify HTTP Failure and Compute Backoff').item.json.error_class, http_status: Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status), error_message: $('Classify HTTP Failure and Compute Backoff').item.json.error_message, replay_endpoint: '/webhook/p05/dlq-replay', execution_id: String($execution.id || '') }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "e12ac176-6453-4006-b8cb-ebeba46c22ea",
+      "name": "Return DLQ Routed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1472,
+        320
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ok",
+              "name": "ok",
+              "value": "={{ true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "decision",
+              "name": "decision",
+              "value": "dlq_dead",
+              "type": "string"
+            },
+            {
+              "id": "outbox_id",
+              "name": "outbox_id",
+              "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.outbox_id) }}",
+              "type": "number"
+            },
+            {
+              "id": "idempotency_key",
+              "name": "idempotency_key",
+              "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.idempotency_key }}",
+              "type": "string"
+            },
+            {
+              "id": "error_class",
+              "name": "error_class",
+              "value": "={{ $('Classify HTTP Failure and Compute Backoff').item.json.error_class }}",
+              "type": "string"
+            },
+            {
+              "id": "http_status",
+              "name": "http_status",
+              "value": "={{ Number($('Classify HTTP Failure and Compute Backoff').item.json.http_status) }}",
+              "type": "number"
+            },
+            {
+              "id": "delay_seconds",
+              "name": "delay_seconds",
+              "value": "={{ 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "next_retry_at",
+              "name": "next_retry_at",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "dlq_event_id",
+              "name": "dlq_event_id",
+              "value": "={{ Number($('Insert DLQ Event Record').item.json.id || 0) }}",
+              "type": "number"
+            },
+            {
+              "id": "classifier_execution_id",
+              "name": "classifier_execution_id",
+              "value": "={{ String($execution.id || \"\") }}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "4763f252-5cbb-40e0-bf26-0940d61e4d45",
+      "name": "On Unhandled Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        416
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "21e00ef6-392f-4b9a-b2c7-0633772d5022",
+      "name": "Record Unhandled Error in DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        272,
+        544
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO proj05_dlq.dlq_events (outbox_id, idempotency_key, error_class, http_status, error_message, failed_payload, failed_workflow_name, failed_execution_id, resolved) VALUES (NULL, $1, 'unhandled_workflow_error', 500, $2, $3::jsonb, $4, $5, FALSE) RETURNING id, error_class, failed_workflow_name, failed_execution_id, created_at",
+        "options": {
+          "queryReplacement": "={{ ['err-' + String($('On Unhandled Workflow Error').item.json.execution?.id || $execution.id || 'unknown'), String($('On Unhandled Workflow Error').item.json.execution?.error?.message || 'Unhandled workflow failure').slice(0, 1000), JSON.stringify($('On Unhandled Workflow Error').item.json || {}), String($('On Unhandled Workflow Error').item.json.workflow?.name || 'unknown_workflow'), String($('On Unhandled Workflow Error').item.json.execution?.id || '')] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "id": "cd62d7a2-8156-40a4-b9fa-8fd540bd181f",
+      "name": "Alert Unhandled Error to Mock Sink",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        496,
+        544
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.SHARED_MOCK_SINK_URL || 'http://mock-sink:8091') + '/webhook/p05' }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: 'proj05_error_trigger', severity: 'critical', event: 'unhandled_workflow_error', dlq_event_id: Number($('Record Unhandled Error in DLQ').item.json.id || 0), failed_workflow: $('On Unhandled Workflow Error').item.json.workflow?.name || 'unknown', failed_execution_id: String($('On Unhandled Workflow Error').item.json.execution?.id || ''), error_message: $('On Unhandled Workflow Error').item.json.execution?.error?.message || 'Unhandled workflow error' }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "722ace8e-e8c7-4457-abd8-e2281663b49d",
+      "name": "Sticky Note 8ac9bd0e",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        0
+      ],
+      "parameters": {
+        "content": "### Error Classification & Global Error Trigger\nRoutes 429 (Retry-After) & 5xx (<5 tries) to backoff; permanent 4xx/exhausted retries and uncaught crashes land in proj05_dlq.dlq_events.",
+        "color": 3,
+        "width": 160,
+        "height": 544
+      }
     }
+  ],
+  "connections": {
+    "When Called by Outbox Worker": {
+      "main": [
+        [
+          {
+            "node": "Classify HTTP Failure and Compute Backoff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify HTTP Failure and Compute Backoff": {
+      "main": [
+        [
+          {
+            "node": "Should Schedule Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Schedule Retry": {
+      "main": [
+        [
+          {
+            "node": "Schedule Backoff Retry in Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Outbox Row DLQ Dead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Backoff Retry in Postgres": {
+      "main": [
+        [
+          {
+            "node": "Return Retry Scheduled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Outbox Row DLQ Dead": {
+      "main": [
+        [
+          {
+            "node": "Insert DLQ Event Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert DLQ Event Record": {
+      "main": [
+        [
+          {
+            "node": "Send DLQ Alert to Mock Sink",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send DLQ Alert to Mock Sink": {
+      "main": [
+        [
+          {
+            "node": "Return DLQ Routed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On Unhandled Workflow Error": {
+      "main": [
+        [
+          {
+            "node": "Record Unhandled Error in DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Unhandled Error in DLQ": {
+      "main": [
+        [
+          {
+            "node": "Alert Unhandled Error to Mock Sink",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "meta": {
+    "aiBuilderAssisted": true,
+    "builderVariant": "mcp"
+  },
+  "nodeGroups": [
+    {
+      "id": "9a4a14a0-93fe-4754-988f-f04fc7863c92",
+      "name": "Classify Failure",
+      "nodeIds": [
+        "effb3437-4016-43e9-9e08-45130ebce210",
+        "03975fc4-3977-487b-93d0-44ba56f3a619"
+      ],
+      "description": "Classifies HTTP 429 Retry-After, transient 5xx backoff, and permanent 4xx failures"
+    },
+    {
+      "id": "2c6ec49d-389e-40bf-be74-c9eb80803afc",
+      "name": "Schedule Backoff Retry",
+      "nodeIds": [
+        "4185af56-0f20-4611-b030-2214fb64fdfc",
+        "fb895474-e116-4441-b0e2-29c8bb97b97a"
+      ],
+      "description": "Updates webhook_outbox with next_retry_at and returns retry metadata"
+    },
+    {
+      "id": "bf898dff-a6d1-46e4-a837-c51293c71325",
+      "name": "Route to DLQ and Alert",
+      "nodeIds": [
+        "9c1a21e5-0220-4781-a754-400415378da3",
+        "b131cd6c-182d-422e-a860-0734898da6fc",
+        "7544b548-0d12-486a-9d59-4c5b906e4f23",
+        "e12ac176-6453-4006-b8cb-ebeba46c22ea"
+      ],
+      "description": "Moves permanent or exhausted failures to dlq_dead, logs dlq_events, and alerts mock-sink"
+    },
+    {
+      "id": "b621c896-d7dd-4c8b-ac7b-92c746fe95c9",
+      "name": "Capture Unhandled Crash",
+      "nodeIds": [
+        "21e00ef6-392f-4b9a-b2c7-0633772d5022",
+        "cd62d7a2-8156-40a4-b9fa-8fd540bd181f"
+      ],
+      "description": "Persists uncaught workflow errors from Error Trigger into dlq_events and notifies sink"
+    }
+  ],
+  "pinData": null,
+  "sourceWorkflowId": null,
+  "tags": [
+    {
+      "name": "webhook-dlq-engine"
+    },
+    {
+      "name": "subworkflow"
+    }
+  ],
+  "versionMetadata": {
+    "name": "Initial version",
+    "description": "Created with 13 nodes: When Called by Outbox Worker, Classify HTTP Failure and Compute Backoff, Should Schedule Retry, Schedule Backoff Retry in Postgres, Return Retry Scheduled and 8 more"
   }
-]
+}
