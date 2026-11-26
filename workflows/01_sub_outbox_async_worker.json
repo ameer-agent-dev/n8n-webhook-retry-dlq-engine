@@ -1,0 +1,915 @@
+Postgres 16 is outside the supported range and receives compatibility support only. Upgrade to Postgres 17 or newer.
+Acquiring database migration lock...
+[
+  {
+    "updatedAt": "2026-11-26T07:58:22.070Z",
+    "createdAt": "2026-11-26T07:55:17.537Z",
+    "id": "Uklk1c73oQ5yDKYQ",
+    "name": "Process Outbox Async Worker",
+    "description": "Claims due proj05_dlq.webhook_outbox rows atomically via FOR UPDATE SKIP LOCKED, delivers payloads downstream with X-Outbox-Id and X-Idempotency-Key headers, marks completed on 2xx, and delegates non-2xx or network failures to Sub-WF 2.",
+    "active": true,
+    "isArchived": false,
+    "nodes": [
+      {
+        "id": "9fa66db4-9479-449f-a8bf-b1cf9648a31f",
+        "name": "When Invoked by Ingress or Sweep",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1.3,
+        "position": [
+          0,
+          288
+        ],
+        "parameters": {
+          "inputSource": "workflowInputs",
+          "workflowInputs": {
+            "values": [
+              {
+                "name": "outbox_id",
+                "type": "number"
+              },
+              {
+                "name": "trigger_source",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "40147c82-08c5-4db8-99ef-47fbf2fb1b26",
+        "name": "Claim Due Outbox Rows",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          272,
+          416
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'locked_processing', locked_at = NOW(), locked_by_execution_id = $2, attempt_count = attempt_count + 1, updated_at = NOW() WHERE id IN (SELECT id FROM proj05_dlq.webhook_outbox WHERE ($1::bigint = 0 OR id = $1::bigint) AND status IN ('pending', 'retry_scheduled') AND (next_retry_at IS NULL OR next_retry_at <= NOW()) ORDER BY id ASC LIMIT 10 FOR UPDATE SKIP LOCKED) RETURNING id, idempotency_key, source_system, event_type, target_url, payload, attempt_count, max_attempts, status",
+          "options": {
+            "queryReplacement": "={{ [Number($('When Invoked by Ingress or Sweep').item.json.outbox_id || 0), String($execution.id || '')] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        },
+        "notes": "Atomically claims pending or due retry_scheduled rows using FOR UPDATE SKIP LOCKED so concurrent workers never double-deliver the same outbox item.",
+        "alwaysOutputData": true
+      },
+      {
+        "id": "1d2bc92c-6408-437d-bf9d-691dadde6199",
+        "name": "Has Claimed Outbox Row",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          496,
+          416
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Boolean($('Claim Due Outbox Rows').item.json.id) }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "4b76bf11-618b-4914-a584-3ec00d981367",
+        "name": "Deliver to Downstream Target",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.5,
+        "position": [
+          752,
+          192
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $('Claim Due Outbox Rows').item.json.target_url || 'http://proj05-mock-downstream:8105/deliver' }}",
+          "sendHeaders": true,
+          "specifyHeaders": "keypair",
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-Outbox-Id",
+                "value": "={{ String($('Claim Due Outbox Rows').item.json.id) }}"
+              },
+              {
+                "name": "X-Idempotency-Key",
+                "value": "={{ String($('Claim Due Outbox Rows').item.json.idempotency_key) }}"
+              },
+              {
+                "name": "X-Attempt-Count",
+                "value": "={{ String($('Claim Due Outbox Rows').item.json.attempt_count) }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "contentType": "json",
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($('Claim Due Outbox Rows').item.json.payload || {}) }}",
+          "options": {
+            "timeout": 10000,
+            "response": {
+              "response": {
+                "fullResponse": true,
+                "neverError": true,
+                "responseFormat": "json"
+              }
+            }
+          }
+        },
+        "notes": "Uses fullResponse + neverError so HTTP 400, 429 (Retry-After), and 503 status codes are inspected and routed by Sub-WF 2 instead of blind retries.",
+        "onError": "continueErrorOutput"
+      },
+      {
+        "id": "f56f1345-ed43-45ec-9939-c2856e977bdf",
+        "name": "Is Downstream 2xx Success",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          1136,
+          96
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict"
+            },
+            "conditions": [
+              {
+                "leftValue": "={{ Number($('Deliver to Downstream Target').item.json.statusCode || 0) >= 200 && Number($('Deliver to Downstream Target').item.json.statusCode || 0) < 300 }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              }
+            ],
+            "combinator": "and"
+          }
+        }
+      },
+      {
+        "id": "99772b61-82f1-4dc8-9734-6ba5de23c622",
+        "name": "Mark Outbox Row Completed",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.8,
+        "position": [
+          1552,
+          128
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "UPDATE proj05_dlq.webhook_outbox SET status = 'completed', locked_at = NULL, locked_by_execution_id = NULL, next_retry_at = NULL, last_http_status = $2::integer, last_error = NULL, last_response = $3::jsonb, completed_at = NOW(), updated_at = NOW() WHERE id = $1::bigint RETURNING id, idempotency_key, status, attempt_count, last_http_status, completed_at",
+          "options": {
+            "queryReplacement": "={{ [Number($('Claim Due Outbox Rows').item.json.id), Number($('Deliver to Downstream Target').item.json.statusCode || 200), JSON.stringify($('Deliver to Downstream Target').item.json.body ?? {})] }}"
+          }
+        },
+        "credentials": {
+          "postgres": {
+            "id": "cred_shared_postgres_01",
+            "name": "Shared Local Postgres"
+          }
+        }
+      },
+      {
+        "id": "6a3a72ee-de3a-47dd-a47f-7bdf9cd65380",
+        "name": "Return Delivery Success",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1776,
+          128
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "claimed",
+                "name": "claimed",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "outcome",
+                "name": "outcome",
+                "value": "completed",
+                "type": "string"
+              },
+              {
+                "id": "outbox_id",
+                "name": "outbox_id",
+                "value": "={{ Number($('Claim Due Outbox Rows').item.json.id) }}",
+                "type": "number"
+              },
+              {
+                "id": "idempotency_key",
+                "name": "idempotency_key",
+                "value": "={{ String($('Claim Due Outbox Rows').item.json.idempotency_key) }}",
+                "type": "string"
+              },
+              {
+                "id": "http_status",
+                "name": "http_status",
+                "value": "={{ Number($('Deliver to Downstream Target').item.json.statusCode || 200) }}",
+                "type": "number"
+              },
+              {
+                "id": "attempt_count",
+                "name": "attempt_count",
+                "value": "={{ Number($('Claim Due Outbox Rows').item.json.attempt_count || 1) }}",
+                "type": "number"
+              },
+              {
+                "id": "worker_execution_id",
+                "name": "worker_execution_id",
+                "value": "={{ String($execution.id || \"\") }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6e24336e-f02d-4db2-af41-9b14675fd043",
+        "name": "Classify Non-2xx Failure via Sub-WF 2",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          1552,
+          320
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "kdzpoWktreCKdHxB"
+          },
+          "mode": "each",
+          "options": {
+            "waitForSubWorkflow": true
+          },
+          "workflowInputs": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "outbox_id": "={{ Number($('Claim Due Outbox Rows').item.json.id) }}",
+              "idempotency_key": "={{ String($('Claim Due Outbox Rows').item.json.idempotency_key) }}",
+              "http_status": "={{ Number($('Deliver to Downstream Target').item.json.statusCode || 500) }}",
+              "retry_after_header": "={{ String($('Deliver to Downstream Target').item.json.headers?.['retry-after'] ?? $('Deliver to Downstream Target').item.json.headers?.['Retry-After'] ?? '') }}",
+              "error_message": "={{ String($('Deliver to Downstream Target').item.json.body?.message ?? $('Deliver to Downstream Target').item.json.body?.error ?? ('HTTP ' + String($('Deliver to Downstream Target').item.json.statusCode || 500))) }}",
+              "response_body": "={{ JSON.stringify($('Deliver to Downstream Target').item.json.body ?? {}) }}",
+              "attempt_count": "={{ Number($('Claim Due Outbox Rows').item.json.attempt_count || 1) }}",
+              "max_attempts": "={{ Number($('Claim Due Outbox Rows').item.json.max_attempts || 5) }}",
+              "payload_json": "={{ JSON.stringify($('Claim Due Outbox Rows').item.json.payload ?? {}) }}"
+            },
+            "schema": [
+              {
+                "id": "outbox_id",
+                "displayName": "outbox_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "idempotency_key",
+                "displayName": "idempotency_key",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "http_status",
+                "displayName": "http_status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "retry_after_header",
+                "displayName": "retry_after_header",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "error_message",
+                "displayName": "error_message",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "response_body",
+                "displayName": "response_body",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "attempt_count",
+                "displayName": "attempt_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "max_attempts",
+                "displayName": "max_attempts",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "payload_json",
+                "displayName": "payload_json",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6d55ab19-19b6-4220-96a8-255430e65b6a",
+        "name": "Return Classified HTTP Failure",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1776,
+          320
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ false }}",
+                "type": "boolean"
+              },
+              {
+                "id": "claimed",
+                "name": "claimed",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "outcome",
+                "name": "outcome",
+                "value": "={{ String($('Classify Non-2xx Failure via Sub-WF 2').item.json.decision || 'classified') }}",
+                "type": "string"
+              },
+              {
+                "id": "outbox_id",
+                "name": "outbox_id",
+                "value": "={{ Number($('Claim Due Outbox Rows').item.json.id) }}",
+                "type": "number"
+              },
+              {
+                "id": "idempotency_key",
+                "name": "idempotency_key",
+                "value": "={{ String($('Claim Due Outbox Rows').item.json.idempotency_key) }}",
+                "type": "string"
+              },
+              {
+                "id": "http_status",
+                "name": "http_status",
+                "value": "={{ Number($('Deliver to Downstream Target').item.json.statusCode || 500) }}",
+                "type": "number"
+              },
+              {
+                "id": "error_class",
+                "name": "error_class",
+                "value": "={{ String($('Classify Non-2xx Failure via Sub-WF 2').item.json.error_class || '') }}",
+                "type": "string"
+              },
+              {
+                "id": "delay_seconds",
+                "name": "delay_seconds",
+                "value": "={{ Number($('Classify Non-2xx Failure via Sub-WF 2').item.json.delay_seconds || 0) }}",
+                "type": "number"
+              },
+              {
+                "id": "next_retry_at",
+                "name": "next_retry_at",
+                "value": "={{ String($('Classify Non-2xx Failure via Sub-WF 2').item.json.next_retry_at || '') }}",
+                "type": "string"
+              },
+              {
+                "id": "dlq_event_id",
+                "name": "dlq_event_id",
+                "value": "={{ Number($('Classify Non-2xx Failure via Sub-WF 2').item.json.dlq_event_id || 0) }}",
+                "type": "number"
+              },
+              {
+                "id": "worker_execution_id",
+                "name": "worker_execution_id",
+                "value": "={{ String($execution.id || \"\") }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "92df0049-c232-4fae-b511-5a26ac5c9a67",
+        "name": "Return Noop Empty Sweep",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          752,
+          384
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "claimed",
+                "name": "claimed",
+                "value": "={{ false }}",
+                "type": "boolean"
+              },
+              {
+                "id": "outcome",
+                "name": "outcome",
+                "value": "noop_no_due_rows",
+                "type": "string"
+              },
+              {
+                "id": "outbox_id",
+                "name": "outbox_id",
+                "value": "={{ 0 }}",
+                "type": "number"
+              },
+              {
+                "id": "worker_execution_id",
+                "name": "worker_execution_id",
+                "value": "={{ String($execution.id || \"\") }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "96dcd815-d5b6-422b-8423-534531e2bc78",
+        "name": "Classify Network Error via Sub-WF 2",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.4,
+        "position": [
+          1024,
+          416
+        ],
+        "parameters": {
+          "source": "database",
+          "workflowId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "kdzpoWktreCKdHxB"
+          },
+          "mode": "each",
+          "options": {
+            "waitForSubWorkflow": true
+          },
+          "workflowInputs": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "outbox_id": "={{ Number($('Claim Due Outbox Rows').item.json.id) }}",
+              "idempotency_key": "={{ String($('Claim Due Outbox Rows').item.json.idempotency_key) }}",
+              "http_status": "={{ 0 }}",
+              "retry_after_header": "",
+              "error_message": "={{ String($json.error?.message || $json.message || 'Downstream connection timeout or refused') }}",
+              "response_body": "={{ JSON.stringify({ error: $json.error?.message || $json.message || 'network_error' }) }}",
+              "attempt_count": "={{ Number($('Claim Due Outbox Rows').item.json.attempt_count || 1) }}",
+              "max_attempts": "={{ Number($('Claim Due Outbox Rows').item.json.max_attempts || 5) }}",
+              "payload_json": "={{ JSON.stringify($('Claim Due Outbox Rows').item.json.payload ?? {}) }}"
+            },
+            "schema": [
+              {
+                "id": "outbox_id",
+                "displayName": "outbox_id",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "idempotency_key",
+                "displayName": "idempotency_key",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "http_status",
+                "displayName": "http_status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "retry_after_header",
+                "displayName": "retry_after_header",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "error_message",
+                "displayName": "error_message",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "response_body",
+                "displayName": "response_body",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              },
+              {
+                "id": "attempt_count",
+                "displayName": "attempt_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "max_attempts",
+                "displayName": "max_attempts",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "number"
+              },
+              {
+                "id": "payload_json",
+                "displayName": "payload_json",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "canBeUsedToMatch": true,
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "eee4e606-ddcc-42e1-9f2d-a487487bf75f",
+        "name": "Return Network Failure",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1248,
+          416
+        ],
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "ok",
+                "name": "ok",
+                "value": "={{ false }}",
+                "type": "boolean"
+              },
+              {
+                "id": "claimed",
+                "name": "claimed",
+                "value": "={{ true }}",
+                "type": "boolean"
+              },
+              {
+                "id": "outcome",
+                "name": "outcome",
+                "value": "={{ String($('Classify Network Error via Sub-WF 2').item.json.decision || 'retry_scheduled') }}",
+                "type": "string"
+              },
+              {
+                "id": "outbox_id",
+                "name": "outbox_id",
+                "value": "={{ Number($('Claim Due Outbox Rows').item.json.id) }}",
+                "type": "number"
+              },
+              {
+                "id": "error_class",
+                "name": "error_class",
+                "value": "network_timeout",
+                "type": "string"
+              },
+              {
+                "id": "worker_execution_id",
+                "name": "worker_execution_id",
+                "value": "={{ String($execution.id || \"\") }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "948e62c4-4ae2-4be0-95c8-da64a419a7cc",
+        "name": "Sticky Note 8ed864b8",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -32,
+          192
+        ],
+        "parameters": {
+          "content": "### Outbox Async Worker (FOR UPDATE SKIP LOCKED)\nClaims due rows atomically, delivers with X-Outbox-Id & X-Idempotency-Key, marks completed only on 2xx, and delegates failures to Sub-WF 2.",
+          "color": 5,
+          "width": 160,
+          "height": 224
+        }
+      }
+    ],
+    "connections": {
+      "When Invoked by Ingress or Sweep": {
+        "main": [
+          [
+            {
+              "node": "Claim Due Outbox Rows",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Claim Due Outbox Rows": {
+        "main": [
+          [
+            {
+              "node": "Has Claimed Outbox Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Has Claimed Outbox Row": {
+        "main": [
+          [
+            {
+              "node": "Deliver to Downstream Target",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Return Noop Empty Sweep",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Deliver to Downstream Target": {
+        "main": [
+          [
+            {
+              "node": "Is Downstream 2xx Success",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Classify Network Error via Sub-WF 2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Is Downstream 2xx Success": {
+        "main": [
+          [
+            {
+              "node": "Mark Outbox Row Completed",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Classify Non-2xx Failure via Sub-WF 2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Outbox Row Completed": {
+        "main": [
+          [
+            {
+              "node": "Return Delivery Success",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Classify Non-2xx Failure via Sub-WF 2": {
+        "main": [
+          [
+            {
+              "node": "Return Classified HTTP Failure",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Classify Network Error via Sub-WF 2": {
+        "main": [
+          [
+            {
+              "node": "Return Network Failure",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "availableInMCP": true,
+      "errorWorkflow": "kdzpoWktreCKdHxB"
+    },
+    "staticData": null,
+    "meta": {
+      "aiBuilderAssisted": true,
+      "builderVariant": "mcp"
+    },
+    "nodeGroups": [
+      {
+        "id": "e1e63fe6-c0b8-4419-ac30-dd2a476e19b2",
+        "name": "Claim Outbox Work",
+        "nodeIds": [
+          "40147c82-08c5-4db8-99ef-47fbf2fb1b26",
+          "1d2bc92c-6408-437d-bf9d-691dadde6199"
+        ],
+        "description": "Atomically locks due pending or retry_scheduled rows via FOR UPDATE SKIP LOCKED"
+      },
+      {
+        "id": "c3635e56-b2e6-4f18-a016-a2171c05aa73",
+        "name": "Complete 2xx Delivery",
+        "nodeIds": [
+          "99772b61-82f1-4dc8-9734-6ba5de23c622",
+          "6a3a72ee-de3a-47dd-a47f-7bdf9cd65380"
+        ],
+        "description": "Marks outbox row completed on HTTP 2xx and returns delivery summary"
+      },
+      {
+        "id": "3b959ef9-3dfa-46c3-85c8-da802caad24c",
+        "name": "Classify Non-2xx Failure",
+        "nodeIds": [
+          "6e24336e-f02d-4db2-af41-9b14675fd043",
+          "6d55ab19-19b6-4220-96a8-255430e65b6a"
+        ],
+        "description": "Delegates 400, 429 Retry-After, and 5xx responses to Sub-WF 2 classifier"
+      },
+      {
+        "id": "3e89a348-74f6-4a05-8bb8-389dae6cbc08",
+        "name": "Handle Network Error",
+        "nodeIds": [
+          "96dcd815-d5b6-422b-8423-534531e2bc78",
+          "eee4e606-ddcc-42e1-9f2d-a487487bf75f"
+        ],
+        "description": "Delegates TCP timeouts and connection errors to Sub-WF 2 for backoff scheduling"
+      }
+    ],
+    "pinData": null,
+    "versionId": "4c7cf97f-a9ae-4f1c-9f4a-bc7b9896e67a",
+    "activeVersionId": "4c7cf97f-a9ae-4f1c-9f4a-bc7b9896e67a",
+    "versionCounter": 2,
+    "triggerCount": 0,
+    "sourceWorkflowId": null,
+    "tags": [
+      {
+        "updatedAt": "2026-11-26T04:00:15.445Z",
+        "createdAt": "2026-11-26T04:00:15.445Z",
+        "id": "xPDPA8oc8k6z2tyT",
+        "name": "subworkflow"
+      },
+      {
+        "updatedAt": "2026-11-26T07:58:20.566Z",
+        "createdAt": "2026-11-26T07:58:20.566Z",
+        "id": "jDGFWeMAzbZ8nJmO",
+        "name": "proj05"
+      },
+      {
+        "updatedAt": "2026-11-26T07:58:22.038Z",
+        "createdAt": "2026-11-26T07:58:22.038Z",
+        "id": "5F7rd1BPkFWfNnzn",
+        "name": "outbox"
+      },
+      {
+        "updatedAt": "2026-11-26T07:58:22.049Z",
+        "createdAt": "2026-11-26T07:58:22.049Z",
+        "id": "fOE7eNiNnTD3tZnI",
+        "name": "worker"
+      }
+    ],
+    "shared": [
+      {
+        "updatedAt": "2026-11-26T07:55:17.537Z",
+        "createdAt": "2026-11-26T07:55:17.537Z",
+        "role": "workflow:owner",
+        "workflowId": "Uklk1c73oQ5yDKYQ",
+        "projectId": "xijPJHRZH6z7wTq3",
+        "project": {
+          "updatedAt": "2026-11-26T02:47:41.107Z",
+          "createdAt": "2026-11-26T02:19:55.645Z",
+          "id": "xijPJHRZH6z7wTq3",
+          "name": "ameer hamza <ameerhamza.ec+10@gmail.com>",
+          "type": "personal",
+          "icon": null,
+          "description": null,
+          "customTelemetryTags": [],
+          "creatorId": "8820c1ff-f529-4ec8-8c96-81b320d0ac54"
+        }
+      }
+    ],
+    "versionMetadata": {
+      "name": "Initial version",
+      "description": "Created with 13 nodes: When Invoked by Ingress or Sweep, Claim Due Outbox Rows, Has Claimed Outbox Row, Deliver to Downstream Target, Is Downstream 2xx Success and 8 more"
+    }
+  }
+]

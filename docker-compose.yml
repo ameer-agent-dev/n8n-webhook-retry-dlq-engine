@@ -1,0 +1,31 @@
+services:
+  proj05-mock-downstream:
+    build:
+      context: .
+      dockerfile: mock-downstream/Dockerfile
+    image: n8n-proj05-mock-downstream:1.0.0
+    container_name: proj05-mock-downstream
+    restart: unless-stopped
+    environment:
+      MOCK_DOWNSTREAM_HOST: "0.0.0.0"
+      MOCK_DOWNSTREAM_PORT: "8105"
+    ports:
+      - "8105:8105"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8105/health', timeout=2); assert r.status == 200"
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - n8n_shared_infra
+
+networks:
+  n8n_shared_infra:
+    external: true
