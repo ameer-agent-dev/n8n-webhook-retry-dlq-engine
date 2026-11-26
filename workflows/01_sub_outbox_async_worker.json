@@ -49,8 +49,9 @@
           "name": "Postgres"
         }
       },
-      "notes": "Atomically claims pending or due retry_scheduled rows using FOR UPDATE SKIP LOCKED so concurrent workers never double-deliver the same outbox item.",
-      "alwaysOutputData": true
+      "alwaysOutputData": true,
+      "notes": "Uses FOR UPDATE SKIP LOCKED so parallel workers never claim the same row.",
+      "notesInFlow": true
     },
     {
       "id": "1d2bc92c-6408-437d-bf9d-691dadde6199",
@@ -79,7 +80,9 @@
           ],
           "combinator": "and"
         }
-      }
+      },
+      "notes": "Branches execution based on the validated guardrail condition.",
+      "notesInFlow": true
     },
     {
       "id": "4b76bf11-618b-4914-a584-3ec00d981367",
@@ -126,8 +129,9 @@
           }
         }
       },
-      "notes": "Uses fullResponse + neverError so HTTP 400, 429 (Retry-After), and 503 status codes are inspected and routed by Sub-WF 2 instead of blind retries.",
-      "onError": "continueErrorOutput"
+      "onError": "continueErrorOutput",
+      "notes": "Captures full HTTP status without throwing so 4xx and 5xx route cleanly.",
+      "notesInFlow": true
     },
     {
       "id": "f56f1345-ed43-45ec-9939-c2856e977bdf",
@@ -156,7 +160,9 @@
           ],
           "combinator": "and"
         }
-      }
+      },
+      "notes": "Branches on live check status so failures trigger immediate recovery.",
+      "notesInFlow": true
     },
     {
       "id": "99772b61-82f1-4dc8-9734-6ba5de23c622",
@@ -178,7 +184,9 @@
         "postgres": {
           "name": "Postgres"
         }
-      }
+      },
+      "notes": "Reads or updates parameterized workflow state in the isolated Postgres schema.",
+      "notesInFlow": true
     },
     {
       "id": "6a3a72ee-de3a-47dd-a47f-7bdf9cd65380",
@@ -671,19 +679,35 @@
       }
     },
     {
-      "id": "948e62c4-4ae2-4be0-95c8-da64a419a7cc",
-      "name": "Sticky Note 8ed864b8",
+      "id": "86333050-12ed-4750-9a95-e9ad53f8ffaa",
+      "name": "Section 1: Atomic Row Claim",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        -32,
-        192
+        0,
+        -112
       ],
       "parameters": {
-        "content": "### Outbox Async Worker (FOR UPDATE SKIP LOCKED)\nClaims due rows atomically, delivers with X-Outbox-Id & X-Idempotency-Key, marks completed only on 2xx, and delegates failures to Sub-WF 2.",
-        "color": 5,
-        "width": 160,
-        "height": 224
+        "content": "### 1. Atomic Row Claim\nClaims due outbox rows using FOR UPDATE SKIP LOCKED.",
+        "width": 976,
+        "height": 144,
+        "color": 5
+      }
+    },
+    {
+      "id": "a0648f75-4230-457a-b356-92fb8a0f92b3",
+      "name": "Section 2: Delivery & Outcome Route",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1008,
+        -112
+      ],
+      "parameters": {
+        "content": "### 2. Delivery & Outcome Route\nPosts payload downstream and hands non-2xx failures to the classifier.",
+        "width": 976,
+        "height": 144,
+        "color": 4
       }
     }
   ],
